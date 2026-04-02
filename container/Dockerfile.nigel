@@ -1,0 +1,88 @@
+# NanoClaw Agent Container — Home Hub (Nigel) customization
+# Extends the base Dockerfile with better-sqlite3 and timezone support
+# for running db-helper.ts inside the container sandbox.
+#
+# Build: docker build -t nanoclaw-nigel -f container/Dockerfile.nigel container/
+# The base layers are duplicated here (not FROM nanoclaw) so we get a single
+# build step. If the upstream Dockerfile changes, sync the top section.
+
+FROM node:22-slim
+
+# --- Base NanoClaw layers (synced from container/Dockerfile) ---
+
+RUN apt-get update && apt-get install -y \
+    chromium \
+    fonts-liberation \
+    fonts-noto-cjk \
+    fonts-noto-color-emoji \
+    libgbm1 \
+    libnss3 \
+    libatk-bridge2.0-0 \
+    libgtk-3-0 \
+    libx11-xcb1 \
+    libxcomposite1 \
+    libxdamage1 \
+    libxrandr2 \
+    libasound2 \
+    libpangocairo-1.0-0 \
+    libcups2 \
+    libdrm2 \
+    libxshmfence1 \
+    curl \
+    git \
+    # Home Hub additions: timezone data + build tools for native addons
+    tzdata \
+    python3 \
+    make \
+    g++ \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
+ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
+
+RUN npm install -g agent-browser @anthropic-ai/claude-code
+
+WORKDIR /app
+
+COPY agent-runner/package*.json ./
+RUN npm install
+COPY agent-runner/ ./
+RUN npm run build
+
+RUN mkdir -p /workspace/group /workspace/global /workspace/extra /workspace/ipc/messages /workspace/ipc/tasks /workspace/ipc/input
+
+# --- Home Hub layer: pre-install better-sqlite3 for Linux ---
+# db-helper.ts needs better-sqlite3 (native C++ addon). The host's macOS-compiled
+# node_modules won't work inside the Linux container. We install a Linux copy at
+# /opt/homehub/node_modules and use selective mounts so the host's node_modules
+# is never visible inside the container.
+
+RUN mkdir -p /opt/homehub && cd /opt/homehub && \
+    npm init -y && \
+    npm install better-sqlite3@11.x tsx
+
+# NODE_PATH lets the agent's db-helper.ts find the Linux-compiled better-sqlite3
+# without needing to modify import paths. Selective mounts (see mount strategy below)
+# ensure the host's node_modules/ is never mounted, so NODE_PATH resolves first.
+ENV NODE_PATH=/opt/homehub/node_modules
+ENV TZ=America/Chicago
+
+# --- Mount strategy (configured in NanoClaw group config, not Dockerfile) ---
+# Only mount what the agent needs — NOT the full project:
+#
+#   ~/Projects/home-hub-v2/scripts/     → /workspace/project/scripts/     (ro)
+#   ~/Projects/home-hub-v2/shared/      → /workspace/project/shared/      (ro)
+#   ~/Projects/home-hub-v2/config/user-map.json → /workspace/project/config/user-map.json (ro)
+#   ~/Projects/home-hub-v2/data/        → /workspace/project/data/        (rw)
+#
+# This excludes: .env (secrets), .git/ (history), node_modules/ (macOS binaries),
+# src/ (dashboard code the agent doesn't need).
+
+RUN printf '#!/bin/bash\nset -e\ncd /app && npx tsc --outDir /tmp/dist 2>&1 >&2\nln -s /app/node_modules /tmp/dist/node_modules\nchmod -R a-w /tmp/dist\ncat > /tmp/input.json\nnode /tmp/dist/index.js < /tmp/input.json\n' > /app/entrypoint.sh && chmod +x /app/entrypoint.sh
+
+RUN chown -R node:node /workspace && chmod 777 /home/node
+
+USER node
+WORKDIR /workspace/group
+
+ENTRYPOINT ["/app/entrypoint.sh"]

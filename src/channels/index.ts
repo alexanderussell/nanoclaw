@@ -5,6 +5,8 @@
 
 // gmail
 
+import './imessage.js';
+
 // slack
 
 // telegram
